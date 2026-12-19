@@ -1,6 +1,6 @@
 // src/components/ventes/VenteForm.jsx
 // ============================================================
-// VERSION FINALE - Selecteur intelligent + recherche produit + modification fiable
+// VERSION FINALE - Recherche client + recherche produit + modification fiable
 // ============================================================
 
 import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
@@ -79,6 +79,7 @@ const VenteFormContent = () => {
   const [saving, setSaving] = useState(false);
   const [adding, setAdding] = useState(false);
   const [loadingProducts, setLoadingProducts] = useState(false);
+  const [loadingClients, setLoadingClients] = useState(false);
   const [clients, setClients] = useState([]);
   const [products, setProducts] = useState([]);
   const [warehouses, setWarehouses] = useState([]);
@@ -89,7 +90,12 @@ const VenteFormContent = () => {
   // ----- Recherche produit (comme dans CommandeForm) -----
   const [productSearch, setProductSearch] = useState('');
   const [debouncedProductSearch, setDebouncedProductSearch] = useState('');
-  const abortRef = useRef(null);
+  const abortProductsRef = useRef(null);
+
+  // ----- Recherche client (meme principe) -----
+  const [clientSearch, setClientSearch] = useState('');
+  const [debouncedClientSearch, setDebouncedClientSearch] = useState('');
+  const abortClientsRef = useRef(null);
 
   const [formData, setFormData] = useState({
     client: '',
@@ -134,12 +140,64 @@ const VenteFormContent = () => {
   };
 
   // ============================================================
+  // CHARGEMENT DES CLIENTS (avec recherche + debounce)
+  // ============================================================
+  const fetchClients = useCallback(async (search = '') => {
+    if (abortClientsRef.current) abortClientsRef.current.abort();
+    const controller = new AbortController();
+    abortClientsRef.current = controller;
+
+    setLoadingClients(true);
+    try {
+      const token = getToken();
+      if (!token) return;
+
+      const params = new URLSearchParams();
+      params.append('page_size', '2000');
+      if (search) params.append('search', search);
+
+      const response = await AxiosInstance.get(
+        `/clients/?${params.toString()}`,
+        {
+          headers: { 'Authorization': `Token ${token}` },
+          signal: controller.signal,
+        }
+      );
+
+      const clientsData = normalize(response.data);
+      setClients(clientsData);
+    } catch (error) {
+      if (error.name === 'CanceledError' || error.name === 'AbortError') return;
+      console.error('Erreur chargement clients:', error);
+    } finally {
+      setLoadingClients(false);
+    }
+  }, []);
+
+  // Debounce recherche client
+  useEffect(() => {
+    const t = setTimeout(
+      () => setDebouncedClientSearch(clientSearch),
+      DEBOUNCE_MS
+    );
+    return () => clearTimeout(t);
+  }, [clientSearch]);
+
+  // Recharger clients quand la recherche change
+  useEffect(() => {
+    if (debouncedClientSearch !== undefined) {
+      fetchClients(debouncedClientSearch);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debouncedClientSearch]);
+
+  // ============================================================
   // CHARGEMENT DES PRODUITS (avec recherche + debounce)
   // ============================================================
   const fetchProducts = useCallback(async (search = '') => {
-    if (abortRef.current) abortRef.current.abort();
+    if (abortProductsRef.current) abortProductsRef.current.abort();
     const controller = new AbortController();
-    abortRef.current = controller;
+    abortProductsRef.current = controller;
 
     setLoadingProducts(true);
     try {
@@ -187,7 +245,7 @@ const VenteFormContent = () => {
   }, [debouncedProductSearch]);
 
   // ============================================================
-  // CHARGEMENT DES DONNEES INITIALES
+  // CHARGEMENT DES DONNEES INITIALES (warehouses uniquement)
   // ============================================================
   useEffect(() => {
     let isMounted = true;
@@ -203,32 +261,16 @@ const VenteFormContent = () => {
 
         console.log('Chargement des donnees initiales...');
 
-        const [clientsRes, warehousesRes] = await Promise.all([
-          AxiosInstance.get('/clients/?page_size=2000', {
-            headers: { 'Authorization': `Token ${token}` }
-          }).catch(err => {
-            console.warn('Erreur clients:', err.message);
-            return { data: [] };
-          }),
-          AxiosInstance.get('/warehouses/?active=true', {
-            headers: { 'Authorization': `Token ${token}` }
-          }).catch(err => {
-            console.warn('Erreur warehouses:', err.message);
-            return { data: [] };
-          })
-        ]);
+        const warehousesRes = await AxiosInstance.get('/warehouses/?active=true', {
+          headers: { 'Authorization': `Token ${token}` }
+        }).catch(err => {
+          console.warn('Erreur warehouses:', err.message);
+          return { data: [] };
+        });
 
         if (!isMounted) return;
 
-        const clientsData = normalize(clientsRes.data);
         const warehousesData = normalize(warehousesRes.data);
-
-        console.log('Donnees chargees:', {
-          clients: clientsData.length,
-          warehouses: warehousesData.length
-        });
-
-        setClients(clientsData);
         setWarehouses(warehousesData);
 
         if (warehousesData.length === 1 && !isEdit) {
@@ -341,6 +383,24 @@ const VenteFormContent = () => {
           }))
         });
 
+        // Charger le client selectionne s'il n'est pas dans la liste
+        const clientId = data.client?.id || data.client_id || data.client;
+        if (clientId && !clients.some(c => c.id === clientId)) {
+          try {
+            const clientRes = await AxiosInstance.get(`/clients/${clientId}/`, {
+              headers: { 'Authorization': `Token ${token}` }
+            });
+            if (clientRes.data && isMounted) {
+              setClients(prev => {
+                if (prev.some(c => c.id === clientRes.data.id)) return prev;
+                return [...prev, clientRes.data];
+              });
+            }
+          } catch (err) {
+            console.warn('Erreur chargement client manquant:', err.message);
+          }
+        }
+
         const lineProductIds = (data.lines || [])
           .map(l => l.product)
           .filter(Boolean);
@@ -387,7 +447,7 @@ const VenteFormContent = () => {
     fetchVente();
 
     return () => { isMounted = false; };
-  }, [id, isEdit, navigate, showNotification, products]);
+  }, [id, isEdit, navigate, showNotification, products, clients]);
 
   // ============================================================
   // CALCUL DES TOTAUX
@@ -878,7 +938,30 @@ const VenteFormContent = () => {
           <h2 className="text-lg font-semibold mb-4 flex items-center gap-2">
             <FileText className="w-5 h-5 text-primary" /> Informations generales
           </h2>
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* RECHERCHE CLIENT */}
+            <div className="form-control">
+              <label className="label">
+                <span className="label-text font-medium">Rechercher un client</span>
+              </label>
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="text"
+                  placeholder="Rechercher un client..."
+                  className="input input-bordered w-full pl-9"
+                  value={clientSearch}
+                  onChange={(e) => setClientSearch(e.target.value)}
+                />
+                {loadingClients && (
+                  <div className="absolute right-3 top-1/2 -translate-y-1/2">
+                    <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* SELECTEUR CLIENT (filtre par la recherche) */}
             <div className="form-control">
               <label className="label">
                 <span className="label-text font-medium">Client</span>
@@ -984,7 +1067,7 @@ const VenteFormContent = () => {
               </div>
             </div>
 
-            {/* SELECTEUR DE PRODUIT (filtré par la recherche) */}
+            {/* SELECTEUR DE PRODUIT (filtre par la recherche) */}
             <div className="col-span-2">
               <label className="label-text text-xs text-gray-500 mb-1 block">
                 Produit
