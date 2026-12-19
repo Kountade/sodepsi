@@ -1,9 +1,9 @@
 // src/components/ventes/VenteForm.jsx
 // ============================================================
-// VERSION FINALE - Selecteur intelligent + modification fiable
+// VERSION FINALE - Selecteur intelligent + recherche produit + modification fiable
 // ============================================================
 
-import React, { useEffect, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import AxiosInstance from '../AxiosInstance';
 import {
@@ -11,8 +11,13 @@ import {
   User, Calendar, DollarSign, FileText,
   Loader2, AlertCircle, CheckCircle, Package,
   Percent, Truck, ShoppingCart, Warehouse,
-  Tag, Layers, Edit3, Eye
+  Tag, Layers, Edit3, Eye, Search
 } from 'lucide-react';
+
+// ============================================================
+// CONSTANTES
+// ============================================================
+const DEBOUNCE_MS = 400;
 
 // ============================================================
 // ERROR BOUNDARY
@@ -81,6 +86,11 @@ const VenteFormContent = () => {
   const [notification, setNotification] = useState(null);
   const [loadingVente, setLoadingVente] = useState(false);
 
+  // ----- Recherche produit (comme dans CommandeForm) -----
+  const [productSearch, setProductSearch] = useState('');
+  const [debouncedProductSearch, setDebouncedProductSearch] = useState('');
+  const abortRef = useRef(null);
+
   const [formData, setFormData] = useState({
     client: '',
     warehouse: '',
@@ -124,6 +134,59 @@ const VenteFormContent = () => {
   };
 
   // ============================================================
+  // CHARGEMENT DES PRODUITS (avec recherche + debounce)
+  // ============================================================
+  const fetchProducts = useCallback(async (search = '') => {
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
+    setLoadingProducts(true);
+    try {
+      const token = getToken();
+      if (!token) return;
+
+      const params = new URLSearchParams();
+      params.append('status', 'active');
+      params.append('page_size', '5000');
+      if (search) params.append('search', search);
+
+      const response = await AxiosInstance.get(
+        `/products/?${params.toString()}`,
+        {
+          headers: { 'Authorization': `Token ${token}` },
+          signal: controller.signal,
+        }
+      );
+
+      const productsData = normalize(response.data);
+      setProducts(productsData);
+    } catch (error) {
+      if (error.name === 'CanceledError' || error.name === 'AbortError') return;
+      console.error('Erreur chargement produits:', error);
+    } finally {
+      setLoadingProducts(false);
+    }
+  }, []);
+
+  // Debounce recherche produit
+  useEffect(() => {
+    const t = setTimeout(
+      () => setDebouncedProductSearch(productSearch),
+      DEBOUNCE_MS
+    );
+    return () => clearTimeout(t);
+  }, [productSearch]);
+
+  // Recharger produits quand la recherche change
+  useEffect(() => {
+    if (debouncedProductSearch !== undefined) {
+      fetchProducts(debouncedProductSearch);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [debouncedProductSearch]);
+
+  // ============================================================
   // CHARGEMENT DES DONNEES INITIALES
   // ============================================================
   useEffect(() => {
@@ -140,7 +203,7 @@ const VenteFormContent = () => {
 
         console.log('Chargement des donnees initiales...');
 
-        const [clientsRes, warehousesRes, productsRes] = await Promise.all([
+        const [clientsRes, warehousesRes] = await Promise.all([
           AxiosInstance.get('/clients/?page_size=2000', {
             headers: { 'Authorization': `Token ${token}` }
           }).catch(err => {
@@ -152,12 +215,6 @@ const VenteFormContent = () => {
           }).catch(err => {
             console.warn('Erreur warehouses:', err.message);
             return { data: [] };
-          }),
-          AxiosInstance.get('/products/?status=active&page_size=5000', {
-            headers: { 'Authorization': `Token ${token}` }
-          }).catch(err => {
-            console.warn('Erreur products:', err.message);
-            return { data: [] };
           })
         ]);
 
@@ -165,16 +222,13 @@ const VenteFormContent = () => {
 
         const clientsData = normalize(clientsRes.data);
         const warehousesData = normalize(warehousesRes.data);
-        const productsData = normalize(productsRes.data);
 
         console.log('Donnees chargees:', {
           clients: clientsData.length,
-          products: productsData.length,
           warehouses: warehousesData.length
         });
 
         setClients(clientsData);
-        setProducts(productsData);
         setWarehouses(warehousesData);
 
         if (warehousesData.length === 1 && !isEdit) {
@@ -883,7 +937,7 @@ const VenteFormContent = () => {
               <Package className="w-5 h-5 text-primary" /> Produits
             </h2>
             <span className="text-sm text-gray-500">
-              {products.length} produit(s) disponible(s) - tapez une lettre dans la liste pour y acceder directement
+              {products.length} produit(s) disponible(s)
             </span>
           </div>
 
@@ -906,18 +960,39 @@ const VenteFormContent = () => {
             </div>
           )}
 
-          {/* Barre d'ajout - SANS CHAMP DE RECHERCHE */}
-          <div className="grid grid-cols-2 md:grid-cols-7 gap-3 mb-4 p-4 bg-gray-50 rounded-xl">
-            {/* SELECTEUR INTELLIGENT : tapez une lettre pour naviguer */}
+          {/* Barre d'ajout AVEC CHAMP DE RECHERCHE */}
+          <div className="grid grid-cols-2 md:grid-cols-8 gap-3 mb-4 p-4 bg-gray-50 rounded-xl">
+            {/* CHAMP DE RECHERCHE PRODUIT */}
+            <div className="col-span-2 relative">
+              <label className="label-text text-xs text-gray-500 mb-1 block">
+                Rechercher un produit
+              </label>
+              <div className="relative">
+                <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
+                <input
+                  type="text"
+                  placeholder="Rechercher..."
+                  value={productSearch}
+                  onChange={(e) => setProductSearch(e.target.value)}
+                  className="input input-bordered w-full pl-9"
+                />
+                {loadingProducts && (
+                  <div className="absolute right-3 top-1/2 -translate-y-1/2">
+                    <Loader2 className="w-4 h-4 animate-spin text-primary" />
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* SELECTEUR DE PRODUIT (filtré par la recherche) */}
             <div className="col-span-2">
               <label className="label-text text-xs text-gray-500 mb-1 block">
-                Tapez une lettre pour sauter au produit
+                Produit
               </label>
               <select
                 className="select select-bordered w-full"
                 value={lineForm.product}
                 onChange={(e) => handleProductSelect(e.target.value)}
-                size="1"
               >
                 <option value="">-- Selectionner un produit --</option>
                 {products.map(product => (
@@ -1271,4 +1346,4 @@ const VenteForm = () => (
   </ErrorBoundary>
 );
 
-export default VenteForm;           
+export default VenteForm;
